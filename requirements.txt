@@ -1,6 +1,8 @@
 gradio==5.0.0
 huggingface_hub>=0.25.1,<1.0
-nudenet>=3.4.2
+nudenet==3.4.2
 opencv-python-headless>=4.10.0.84
 Pillow>=10.0.0
 numpy>=1.26.0
+# CUDA 12.x build; NudeNet uses ONNX Runtime for inference.
+onnxruntime-gpu==1.20.1
