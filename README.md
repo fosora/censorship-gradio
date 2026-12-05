@@ -3,20 +3,20 @@ title: Censorship
 emoji: 🛡️
 colorFrom: blue
 colorTo: purple
-sdk: streamlit
-sdk_version: 1.40.0
+sdk: gradio
+sdk_version: 5.0.0
 app_file: app.py
 pinned: false
 ---
 
-# Censorship — NSFW Image Censor
+# Censorship — Gradio
 
-A Streamlit application for Hugging Face Spaces, adapted from
+A Gradio application for Hugging Face Spaces, adapted from
 [fosora/censorship](https://github.com/fosora/censorship).
 
-Upload one or more images, detect selected NudeNet classes, pixelate detected
-regions, inspect a detection overlay, and download individual PNGs or a ZIP
-containing the batch results and a JSON report.
+Upload multiple images, detect selected NudeNet classes, pixelate detected
+regions, inspect original/censored/debug previews, and download a ZIP archive
+with the processed images and a JSON report.
 
 ## Features
 
@@ -24,9 +24,9 @@ containing the batch results and a JSON report.
 - NudeNet ONNX inference
 - Selectable detection classes and confidence threshold
 - Adjustable pixelation strength
-- Original / censored comparison and detection-overlay preview
-- Individual PNG downloads and batch ZIP export
+- Original, censored, and detection-overlay previews
 - JSON report with detection classes, scores, and bounding boxes
+- Batch ZIP export
 
 ## Run locally
 
@@ -35,30 +35,29 @@ python -m venv .venv
 # Windows: .venv\\Scripts\\activate
 # Linux/macOS: source .venv/bin/activate
 pip install -r requirements.txt
-streamlit run app.py
+python app.py
 ```
 
 ## Deploy to Hugging Face Spaces
 
-1. Create a new Space and select **Streamlit** as the SDK.
-2. Set the hardware to CPU (GPU is optional).
-3. Upload or push the files from this repository.
-4. Hugging Face Spaces installs `requirements.txt` and starts `app.py`.
+1. Create a new Space and select **Gradio** as the SDK.
+2. Choose CPU hardware to start (GPU is optional).
+3. Push the files in this repository to the Space, or configure the Space to use this repository.
+4. Hugging Face Spaces installs `requirements.txt` and launches `app.py`.
 
-The first inference may take longer while NudeNet initializes/downloads its
-default ONNX weights. The model is cached for the lifetime of the Space process.
+The first inference can take longer while NudeNet initializes and obtains its
+default ONNX weights. The detector is reused for subsequent requests while the
+Space process remains alive.
 
 ## Privacy and resource notes
 
-Uploaded images are handled in the running Space container and temporary files
-are removed after inference. Do not assume a public Space is a private service:
-the Space owner controls the runtime. The Space has finite memory, CPU, storage,
-and execution time; process large batches in smaller groups.
+Images are processed by the Space runtime. The app creates a temporary copy
+for NudeNet inference and removes it after detection; the generated ZIP is kept
+temporarily so it can be downloaded. A public Space is not a private service:
+the Space owner controls the runtime. Large batches may exceed available CPU
+memory or execution resources, so process them in smaller groups.
 
 ## Credits
 
 - Original CLI and image-censoring logic: [fosora/censorship](https://github.com/fosora/censorship)
 - Detection engine: [NudeNet](https://github.com/notAI-tech/NudeNet)
-
-This project is licensed under the MIT License, consistent with the original
-repository.
