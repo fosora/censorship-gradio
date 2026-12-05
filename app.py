@@ -1,22 +1,17 @@
 from __future__ import annotations
 
-import io
 import json
+import os
+import tempfile
 import zipfile
+from pathlib import Path
 from typing import Any
 
 import cv2
+import gradio as gr
 import numpy as np
-import streamlit as st
 from PIL import Image, ImageDraw
 from nudenet import NudeDetector
-
-
-st.set_page_config(
-    page_title="Censorship · NSFW Image Censor",
-    page_icon="🛡️",
-    layout="wide",
-)
 
 LABELS = [
     "FEMALE_GENITALIA_COVERED",
@@ -25,31 +20,27 @@ LABELS = [
     "MALE_GENITALIA_EXPOSED",
 ]
 
+_detector: NudeDetector | None = None
 
-@st.cache_resource(show_spinner="Loading NudeNet model…")
+
 def load_detector() -> NudeDetector:
-    """Load the default NudeNet ONNX detector once per Space process."""
-    return NudeDetector()
+    """Initialize NudeNet once and reuse it for subsequent requests."""
+    global _detector
+    if _detector is None:
+        _detector = NudeDetector()
+    return _detector
 
 
-def decode_image(data: bytes) -> tuple[np.ndarray, Image.Image]:
-    pil_image = Image.open(io.BytesIO(data)).convert("RGB")
-    rgb = np.asarray(pil_image)
-    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), pil_image
-
-
-def normalize_box(box: Any, width: int, height: int) -> tuple[int, int, int, int] | None:
+def normalize_box(box: Any, width: int, height: int):
     if not isinstance(box, (list, tuple)) or len(box) != 4:
         return None
     x, y, w, h = (int(round(float(value))) for value in box)
     x1, y1 = max(0, x), max(0, y)
     x2, y2 = min(width, x + w), min(height, y + h)
-    if x2 <= x1 or y2 <= y1:
-        return None
-    return x1, y1, x2, y2
+    return (x1, y1, x2, y2) if x2 > x1 and y2 > y1 else None
 
 
-def pixelate_region(image: np.ndarray, bounds: tuple[int, int, int, int], block_size: int) -> None:
+def pixelate_region(image: np.ndarray, bounds: tuple[int, int, int, int], block_size: int):
     x1, y1, x2, y2 = bounds
     region = image[y1:y2, x1:x2]
     if region.size == 0:
@@ -62,15 +53,13 @@ def pixelate_region(image: np.ndarray, bounds: tuple[int, int, int, int], block_
     )
 
 
-def draw_debug_image(
-    original: Image.Image, detections: list[dict[str, Any]], min_confidence: float
-) -> Image.Image:
+def draw_debug_image(original: Image.Image, detections: list[dict], threshold: float):
     preview = original.copy()
     draw = ImageDraw.Draw(preview)
     width, height = preview.size
     for item in detections:
         score = float(item.get("score", 0))
-        if score < min_confidence:
+        if score < threshold:
             continue
         bounds = normalize_box(item.get("box"), width, height)
         if bounds is None:
@@ -81,206 +70,202 @@ def draw_debug_image(
     return preview
 
 
-def process_image(
-    uploaded_file,
+def process_one(
+    file_path: str,
     detector: NudeDetector,
     selected_labels: list[str],
-    min_confidence: float,
+    confidence: float,
     pixel_size: int,
-    force_process: bool,
-) -> dict[str, Any]:
-    raw = uploaded_file.getvalue()
-    original_bgr, original_pil = decode_image(raw)
-    height, width = original_bgr.shape[:2]
+):
+    path = Path(file_path)
+    original = Image.open(path).convert("RGB")
+    rgb = np.asarray(original)
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    height, width = bgr.shape[:2]
 
-    # NudeNet accepts a filesystem path. Use a temporary file and always clean it up.
-    import os
-    import tempfile
-
-    suffix = os.path.splitext(uploaded_file.name)[1] or ".png"
-    temp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temp:
-            temp.write(raw)
-            temp_path = temp.name
-        raw_detections = detector.detect(temp_path)
-    finally:
-        if temp_path and os.path.exists(temp_path):
-            os.unlink(temp_path)
-
-    detections = [
+    raw_detections = detector.detect(str(path))
+    selected = [
         item for item in raw_detections
         if item.get("class") in selected_labels
-        and float(item.get("score", 0)) >= min_confidence
+        and float(item.get("score", 0)) >= confidence
     ]
 
-    censored_bgr = original_bgr.copy()
-    applied = 0
-    for item in detections:
+    censored = bgr.copy()
+    applied = []
+    for item in selected:
         bounds = normalize_box(item.get("box"), width, height)
         if bounds is not None:
-            pixelate_region(censored_bgr, bounds, pixel_size)
-            applied += 1
+            pixelate_region(censored, bounds, pixel_size)
+            applied.append(item)
 
-    if force_process and applied == 0:
-        # Force-process mirrors the CLI's option: emit an output even with no detections.
-        pass
-
-    censored_rgb = cv2.cvtColor(censored_bgr, cv2.COLOR_BGR2RGB)
-    censored_pil = Image.fromarray(censored_rgb)
-    debug_pil = draw_debug_image(original_pil, raw_detections, min_confidence)
-
-    serializable = []
+    censored_image = Image.fromarray(cv2.cvtColor(censored, cv2.COLOR_BGR2RGB))
+    debug_image = draw_debug_image(original, selected, confidence)
+    report_detections = []
     for item in raw_detections:
-        serializable.append({
+        report_detections.append({
             "class": item.get("class"),
             "score": float(item.get("score", 0)),
             "box": [int(v) for v in item.get("box", [])],
-            "selected": item in detections,
+            "selected": item in selected,
         })
 
     return {
-        "name": uploaded_file.name,
-        "original": original_pil,
-        "censored": censored_pil,
-        "debug": debug_pil,
-        "detections": serializable,
-        "selected_count": applied,
+        "name": path.name,
+        "original": original,
+        "censored": censored_image,
+        "debug": debug_image,
+        "detections": report_detections,
+        "selected_count": len(applied),
         "raw_count": len(raw_detections),
-        "status": "processed" if applied or force_process else "no matching detections",
+        "status": "processed" if applied else "no matching detections",
     }
 
 
-def image_to_bytes(image: Image.Image, image_format: str = "PNG") -> bytes:
-    output = io.BytesIO()
-    image.save(output, format=image_format)
-    return output.getvalue()
+def run_censorship(
+    files,
+    selected_labels,
+    confidence,
+    pixel_size,
+    include_debug,
+    progress=gr.Progress(),
+):
+    if not files:
+        raise gr.Error("Upload at least one image.")
+    if not selected_labels:
+        raise gr.Error("Select at least one detection class.")
 
+    detector = load_detector()
+    results = []
+    errors = []
+    gallery = []
+    report = []
 
-def build_archive(results: list[dict[str, Any]], include_debug: bool) -> bytes:
-    output = io.BytesIO()
-    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
-        report = []
-        for index, result in enumerate(results, start=1):
-            safe_name = result["name"].replace("/", "_").replace("\\", "_")
-            stem = safe_name.rsplit(".", 1)[0]
-            archive.writestr(
-                f"censored/{stem}_censored.png",
-                image_to_bytes(result["censored"]),
+    for index, file in enumerate(files):
+        file_path = file if isinstance(file, str) else getattr(file, "name", None)
+        if not file_path:
+            continue
+        filename = Path(file_path).name
+        progress((index + 1) / len(files), desc=f"Processing {filename}")
+        try:
+            result = process_one(
+                file_path, detector, selected_labels, confidence, int(pixel_size)
             )
+            results.append(result)
+            gallery.append((result["original"], f"{filename} — Original"))
+            gallery.append((result["censored"], f"{filename} — Censored"))
             if include_debug:
-                archive.writestr(
-                    f"debug/{stem}_debug.png",
-                    image_to_bytes(result["debug"]),
-                )
+                gallery.append((result["debug"], f"{filename} — Detection overlay"))
             report.append({
                 "name": result["name"],
                 "status": result["status"],
                 "selected_detections": result["selected_count"],
-                "all_detections": result["detections"],
+                "detections": result["detections"],
             })
+        except Exception as exc:
+            errors.append(f"{filename}: {exc}")
+
+    if not results:
+        raise gr.Error("No images could be processed. " + " | ".join(errors))
+
+    archive_path = None
+    with tempfile.NamedTemporaryFile(suffix=".zip", prefix="censorship_", delete=False) as temp:
+        archive_path = temp.name
+
+    with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive:
+        for result in results:
+            stem = Path(result["name"]).stem
+            archive.writestr(
+                f"censored/{stem}_censored.png",
+                image_bytes(result["censored"]),
+            )
+            if include_debug:
+                archive.writestr(
+                    f"debug/{stem}_debug.png",
+                    image_bytes(result["debug"]),
+                )
         archive.writestr("results.json", json.dumps(report, indent=2))
-    output.seek(0)
+
+    summary = (
+        f"Completed: {len(results)} image(s), "
+        f"{sum(item['selected_count'] for item in results)} region(s) pixelated."
+    )
+    if errors:
+        summary += "\n\nSome files could not be processed:\n" + "\n".join(errors)
+    return gallery, summary, json.dumps(report, indent=2), archive_path
+
+
+def image_bytes(image: Image.Image) -> bytes:
+    import io
+    output = io.BytesIO()
+    image.save(output, format="PNG")
     return output.getvalue()
 
 
-st.title("🛡️ Censorship")
-st.caption("Automatically detect selected NSFW regions and censor them with pixelation.")
-st.info(
-    "Images are processed in this Space session. They are not added to the repository. "
-    "Avoid uploading sensitive images if you do not trust the Space operator."
-)
-
-with st.sidebar:
-    st.header("Detection settings")
-    selected_labels = st.multiselect(
-        "Detection classes",
-        LABELS,
-        default=LABELS,
-        help="Only the selected NudeNet classes will be pixelated.",
-    )
-    confidence = st.slider("Minimum confidence", 0.0, 1.0, 0.5, 0.05)
-    pixel_size = st.slider(
-        "Pixelation strength", min_value=2, max_value=64, value=12,
-        help="Higher values create larger pixel blocks.",
-    )
-    include_debug = st.checkbox("Include detection-overlay images in ZIP", value=True)
-    force_process = st.checkbox(
-        "Always export an output, even with no matching detections", value=True
+with gr.Blocks(title="Censorship — NSFW Image Censor", theme=gr.themes.Soft()) as demo:
+    gr.Markdown(
+        """
+        # 🛡️ Censorship
+        Automatically detect selected NudeNet classes and pixelate matching
+        regions in your images.
+        
+        **Privacy:** files are processed by this Hugging Face Space. Temporary
+        files and generated ZIP archives reside in its runtime environment.
+        Do not upload sensitive images to a Space you do not trust.
+        """
     )
 
-uploaded_files = st.file_uploader(
-    "Upload one or more images",
-    type=["jpg", "jpeg", "png", "webp", "bmp"],
-    accept_multiple_files=True,
-)
-
-if uploaded_files:
-    st.write(f"**{len(uploaded_files)} image(s) ready**")
-    if st.button("Run censorship", type="primary", use_container_width=True):
-        if not selected_labels:
-            st.error("Select at least one detection class.")
-        else:
-            try:
-                detector = load_detector()
-                progress = st.progress(0, text="Starting…")
-                results = []
-                status_area = st.empty()
-                for index, uploaded in enumerate(uploaded_files):
-                    status_area.write(f"Processing **{uploaded.name}**…")
-                    try:
-                        result = process_image(
-                            uploaded, detector, selected_labels, confidence,
-                            pixel_size, force_process
-                        )
-                        results.append(result)
-                    except Exception as exc:
-                        st.error(f"Could not process {uploaded.name}: {exc}")
-                    progress.progress(
-                        (index + 1) / len(uploaded_files),
-                        text=f"Processed {index + 1} of {len(uploaded_files)}",
-                    )
-                status_area.empty()
-                st.session_state["censorship_results"] = results
-                st.session_state["censorship_debug"] = include_debug
-                if results:
-                    st.success(f"Finished processing {len(results)} image(s).")
-            except Exception as exc:
-                st.exception(exc)
-
-results = st.session_state.get("censorship_results", [])
-if results:
-    st.divider()
-    st.header("Results")
-    st.caption("Compare the original image with its censored version.")
-    for result in results:
-        with st.expander(
-            f"{result['name']} · {result['selected_count']} region(s) censored",
-            expanded=True,
-        ):
-            left, right = st.columns(2)
-            with left:
-                st.image(result["original"], caption="Original", use_container_width=True)
-            with right:
-                st.image(result["censored"], caption="Censored", use_container_width=True)
-            if st.session_state.get("censorship_debug", True):
-                st.image(result["debug"], caption="Detection overlay", use_container_width=True)
-            st.caption(
-                f"Status: {result['status']} · "
-                f"{result['raw_count']} total detection(s) from NudeNet"
+    with gr.Row():
+        with gr.Column(scale=2):
+            image_files = gr.File(
+                label="Upload images",
+                file_count="multiple",
+                file_types=["image"],
+                type="filepath",
             )
-            st.download_button(
-                "Download censored PNG",
-                data=image_to_bytes(result["censored"]),
-                file_name=f"{result['name'].rsplit('.', 1)[0]}_censored.png",
-                mime="image/png",
-                key=f"download_{result['name']}",
+            classes = gr.CheckboxGroup(
+                choices=LABELS,
+                value=LABELS,
+                label="Detection classes",
             )
-    st.download_button(
-        "Download all results (ZIP)",
-        data=build_archive(results, st.session_state.get("censorship_debug", True)),
-        file_name="censorship_results.zip",
-        mime="application/zip",
-        type="primary",
-        use_container_width=True,
+            confidence = gr.Slider(
+                minimum=0, maximum=1, value=0.5, step=0.05,
+                label="Minimum confidence",
+            )
+            pixel_size = gr.Slider(
+                minimum=2, maximum=64, value=12, step=1,
+                label="Pixelation strength (larger = coarser blocks)",
+            )
+            include_debug = gr.Checkbox(
+                value=True, label="Include detection-overlay images in results and ZIP"
+            )
+            run_button = gr.Button("Run censorship", variant="primary")
+
+        with gr.Column(scale=3):
+            status = gr.Markdown("Upload images and configure the detection settings.")
+            gallery = gr.Gallery(
+                label="Image results",
+                columns=2,
+                height="auto",
+                object_fit="contain",
+                preview=True,
+            )
+            report_json = gr.Code(label="Detection report (JSON)", language="json")
+            download = gr.File(label="Download all results (ZIP)")
+
+    run_button.click(
+        fn=run_censorship,
+        inputs=[image_files, classes, confidence, pixel_size, include_debug],
+        outputs=[gallery, status, report_json, download],
     )
+
+    gr.Markdown(
+        """
+        ---
+        Detection powered by [NudeNet](https://github.com/notAI-tech/NudeNet).
+        Adapted from [fosora/censorship](https://github.com/fosora/censorship).
+        """
+    )
+
+
+if __name__ == "__main__":
+    demo.queue().launch()
