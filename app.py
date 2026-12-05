@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import spaces
+
 import json
 import os
 import tempfile
@@ -11,8 +13,6 @@ import cv2
 import gradio as gr
 import numpy as np
 from PIL import Image, ImageDraw
-from nudenet import NudeDetector
-
 LABELS = [
     "FEMALE_GENITALIA_COVERED",
     "FEMALE_GENITALIA_EXPOSED",
@@ -20,14 +20,61 @@ LABELS = [
     "MALE_GENITALIA_EXPOSED",
 ]
 
-_detector: NudeDetector | None = None
+_detector = None
+_detector_provider = "not initialized"
 
 
-def load_detector() -> NudeDetector:
-    """Initialize NudeNet once and reuse it for subsequent requests."""
-    global _detector
+def load_detector():
+    """Initialize NudeNet and use ONNX Runtime CUDA when it is available."""
+    global _detector, _detector_provider
+
     if _detector is None:
-        _detector = NudeDetector()
+        # Import torch before ONNX Runtime so its CUDA/cuDNN libraries are
+        # available to onnxruntime-gpu on Hugging Face GPU hardware.
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            pass
+
+        import onnxruntime as ort
+        import nudenet
+        from nudenet import NudeDetector
+
+        model_path = Path(nudenet.__file__).resolve().parent / "320n.onnx"
+        available_providers = ort.get_available_providers()
+
+        detector = NudeDetector()
+
+        if "CUDAExecutionProvider" in available_providers:
+            try:
+                gpu_session = ort.InferenceSession(
+                    str(model_path),
+                    providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+                )
+                active_providers = gpu_session.get_providers()
+                if "CUDAExecutionProvider" not in active_providers:
+                    raise RuntimeError(
+                        "ONNX Runtime did not activate CUDAExecutionProvider."
+                    )
+
+                # NudeNet 3.4.2 creates its session with the default provider.
+                # Replace it with the CUDA-enabled session while keeping its
+                # own preprocessing and detection/postprocessing implementation.
+                detector.onnx_session = gpu_session
+                _detector_provider = ", ".join(active_providers)
+            except Exception as gpu_error:
+                _detector_provider = (
+                    "CPUExecutionProvider "
+                    f"(CUDA initialization failed: {type(gpu_error).__name__}: {gpu_error})"
+                )
+        else:
+            _detector_provider = (
+                "CPUExecutionProvider "
+                "(CUDAExecutionProvider is not installed or available)"
+            )
+
+        _detector = detector
+
     return _detector
 
 
@@ -121,6 +168,7 @@ def process_one(
     }
 
 
+@spaces.GPU(duration=120)
 def run_censorship(
     files,
     selected_labels,
@@ -187,7 +235,8 @@ def run_censorship(
 
     summary = (
         f"Completed: {len(results)} image(s), "
-        f"{sum(item['selected_count'] for item in results)} region(s) pixelated."
+        f"{sum(item['selected_count'] for item in results)} region(s) pixelated.\n\n"
+        f"**Inference provider:** {_detector_provider}"
     )
     if errors:
         summary += "\n\nSome files could not be processed:\n" + "\n".join(errors)
