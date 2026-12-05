@@ -6,6 +6,7 @@ colorTo: purple
 sdk: gradio
 sdk_version: 5.0.0
 app_file: app.py
+suggested_hardware: zero-a10g
 pinned: false
 ---
 
@@ -41,9 +42,16 @@ python app.py
 ## Deploy to Hugging Face Spaces
 
 1. Create a new Space and select **Gradio** as the SDK.
-2. Choose CPU hardware to start (GPU is optional).
+2. In **Settings → Hardware**, select **ZeroGPU** (or a compatible dedicated NVIDIA GPU).
 3. Push the files in this repository to the Space, or configure the Space to use this repository.
 4. Hugging Face Spaces installs `requirements.txt` and launches `app.py`.
+
+The Gradio batch handler is decorated with `@spaces.GPU`. When CUDA is
+available, the app replaces NudeNet's default ONNX session with an
+`onnxruntime-gpu` session using `CUDAExecutionProvider`. If CUDA cannot be
+initialized, inference falls back to CPU and the result status identifies the
+active provider. The `suggested_hardware` metadata is only a recommendation;
+you must select the hardware in the Space settings yourself.
 
 The first inference can take longer while NudeNet initializes and obtains its
 default ONNX weights. The detector is reused for subsequent requests while the
